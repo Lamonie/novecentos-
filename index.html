@@ -1,1 +1,170 @@
+Import { Router } from "express";
+import { spawn } from "child_process";
+import { URL } from "url";
+import https from "https";
+import http from "http";
 
+const router = Router();
+
+function isValidVideoUrl(raw: string): boolean {
+  try {
+    const u = new URL(raw);
+    return u.protocol === "http:" || u.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+function formatDuration(seconds: number): string {
+  const h = Math.floor(seconds / 3600);
+  const m = Math.floor((seconds % 3600) / 60);
+  const s = seconds % 60;
+  if (h > 0) return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+function formatViews(n: number): string {
+  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(1)}B views`;
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M views`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(0)}K views`;
+  return `${n} views`;
+}
+
+// GET /api/downloader/info?url=<url>
+router.get("/downloader/info", async (req, res) => {
+  const url = String(req.query.url || "").trim();
+
+  if (!url || !isValidVideoUrl(url)) {
+    res.status(400).json({ error: "Invalid or missing URL" });
+    return;
+  }
+
+  const ytdlp = spawn("/home/runner/workspace/.pythonlibs/bin/yt-dlp", [
+    "--dump-json",
+    "--no-warnings",
+    "--no-playlist",
+    url,
+  ]);
+
+  let raw = "";
+  let errOut = "";
+
+  ytdlp.stdout.on("data", (chunk: Buffer) => { raw += chunk.toString(); });
+  ytdlp.stderr.on("data", (chunk: Buffer) => { errOut += chunk.toString(); });
+
+  ytdlp.on("close", (code) => {
+    if (code !== 0) {
+      req.log.error({ errOut }, "yt-dlp info failed");
+      res.status(500).json({ error: "Could not fetch video info. Make sure the URL is public and supported." });
+      return;
+    }
+
+    try {
+      const info = JSON.parse(raw);
+
+      // Collect available heights from formats
+      const heights: number[] = (info.formats ?? [])
+        .filter((f: { height?: number; vcodec?: string }) => f.vcodec && f.vcodec !== "none" && f.height)
+        .map((f: { height: number }) => f.height);
+
+      const maxHeight = heights.length > 0 ? Math.max(...heights) : 0;
+
+      // Best thumbnail — prefer maxresdefault-equivalent
+      const thumbnail: string =
+        info.thumbnail ??
+        (Array.isArray(info.thumbnails) && info.thumbnails.length > 0
+          ? info.thumbnails.at(-1)?.url ?? ""
+          : "");
+
+      res.json({
+        title: info.title ?? "Unknown Title",
+        uploader: info.uploader ?? info.channel ?? "Unknown",
+        duration: formatDuration(info.duration ?? 0),
+        views: formatViews(info.view_count ?? 0),
+        thumbnail,
+        available: {
+          "720p":  maxHeight >= 720,
+          "1080p": maxHeight >= 1080,
+          "4k":    maxHeight >= 2160,
+        },
+      });
+    } catch {
+      res.status(500).json({ error: "Failed to parse video info" });
+    }
+  });
+});
+
+// GET /api/downloader/download?url=<url>&quality=720p|1080p|4k|cover
+router.get("/downloader/download", (req, res) => {
+  const url  = String(req.query.url     || "").trim();
+  const qual = String(req.query.quality || "").trim();
+
+  if (!url || !isValidVideoUrl(url)) {
+    res.status(400).json({ error: "Invalid or missing URL" });
+    return;
+  }
+
+  const allowed = ["720p", "1080p", "4k", "cover"];
+  if (!allowed.includes(qual)) {
+    res.status(400).json({ error: "Invalid quality. Use 720p, 1080p, 4k or cover." });
+    return;
+  }
+
+  // For cover: fetch thumbnail and stream it as a download
+  if (qual === "cover") {
+    const ytdlp = spawn("/home/runner/workspace/.pythonlibs/bin/yt-dlp", ["--dump-json", "--no-warnings", "--no-playlist", url]);
+    let raw = "";
+    ytdlp.stdout.on("data", (c: Buffer) => { raw += c.toString(); });
+    ytdlp.on("close", (code) => {
+      if (code !== 0) { res.status(500).json({ error: "Could not fetch cover" }); return; }
+      try {
+        const info = JSON.parse(raw);
+        const thumb: string = info.thumbnail ?? (Array.isArray(info.thumbnails) ? info.thumbnails.at(-1)?.url : "") ?? "";
+        if (!thumb) { res.status(404).json({ error: "No thumbnail found" }); return; }
+        const httpClient = thumb.startsWith("https") ? https : http;
+        httpClient.get(thumb, (imgRes) => {
+          res.setHeader("Content-Type", imgRes.headers["content-type"] || "image/jpeg");
+          res.setHeader("Content-Disposition", `attachment; filename="cover.jpg"`);
+          imgRes.pipe(res as unknown as NodeJS.WritableStream);
+        });
+      } catch { res.status(500).json({ error: "Failed" }); }
+    });
+    return;
+  }
+
+  const formatMap: Record<string, string> = {
+    "720p":  "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best[height<=720]",
+    "1080p": "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]",
+    "4k":    "bestvideo[height<=2160][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=2160]+bestaudio/best[height<=2160]",
+  };
+
+  const safeName = `video_${qual}.mp4`.replace(/[^a-zA-Z0-9._-]/g, "_");
+
+  res.setHeader("Content-Type", "video/mp4");
+  res.setHeader("Content-Disposition", `attachment; filename="${safeName}"`);
+  res.setHeader("X-Accel-Buffering", "no");
+
+  const ytdlp = spawn("/home/runner/workspace/.pythonlibs/bin/yt-dlp", [
+    "-f", formatMap[qual],
+    "--merge-output-format", "mp4",
+    "--no-playlist",
+    "-o", "-",   // "-" = stdout (pipe directly to response)
+    url,
+  ]);
+
+  ytdlp.stdout.pipe(res);  // stream mp4 bytes straight to the browser
+
+  ytdlp.stderr.on("data", (c: Buffer) => {
+    req.log.info({ msg: c.toString().trim() }, "yt-dlp");
+  });
+
+  ytdlp.on("close", (code) => {
+    if (code !== 0 && !res.headersSent) {
+      res.status(500).json({ error: "Download failed" });
+    }
+  });
+
+  res.on("close", () => { ytdlp.kill(); }); // kill yt-dlp if client disconnects
+});
+
+export default router;
